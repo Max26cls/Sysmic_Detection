@@ -19,7 +19,6 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "cmsis_os.h"
-#include "lwip.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -41,7 +40,7 @@ typedef struct
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define SYSTEME_EN_MARCHE 1U
-#define SYSTEME_EN_MARCHE 1U
+#define RESEAU_PRET       2U
 #define ADC_NB_VOIES      3U
 #define DEBUG_QUEUE_LEN   16U
 /* USER CODE END PD */
@@ -232,6 +231,11 @@ int main(void)
   /* USER CODE BEGIN RTOS_MUTEX */
   uartMutex = osMutexNew(NULL);
   if (uartMutex == NULL)
+  {
+    Error_Handler();
+  }
+  lwipMutex = osMutexNew(NULL);
+  if (lwipMutex == NULL)
   {
     Error_Handler();
   }
@@ -653,10 +657,16 @@ void StartDefaultTask(void *argument)
   /* init code for LWIP */
   MX_LWIP_Init();
   /* USER CODE BEGIN 5 */
-  for(;;)
-  {
-    osDelay(1000);
-  }
+  Debug_EnvoyerMessage("defaultTask", "LWIP initialise");
+   osEventFlagsSet(etatSysteme, RESEAU_PRET);   /* LwIP est prêt */
+
+   for(;;)
+   {
+     osMutexAcquire(lwipMutex, osWaitForever);  /* LwIP à nous seuls  */
+     MX_LWIP_Process();       /* lit les trames reçues, répond au ping */
+     osMutexRelease(lwipMutex);                 /* on le rend         */
+     osDelay(5);                                /* toutes les 5 ms    */
+   }
   /* USER CODE END 5 */
 }
 
@@ -792,7 +802,7 @@ void StartHeartbeatTask(void *argument)
 /* USER CODE END Header_StartBroadcastTask */
 void StartBroadcastTask(void *argument)
 {
-	/* USER CODE BEGIN StartBroadcastTask */
+  /* USER CODE BEGIN StartBroadcastTask */
 	  int initFait = 0;
 	  char buf[48];
 
@@ -832,7 +842,7 @@ void StartBroadcastTask(void *argument)
 	      osDelayUntil(prochainEnvoi);     /* 30 s pile, sans dérive */
 	    }
 	  }
-	  /* USER CODE END StartBroadcastTask */
+  /* USER CODE END StartBroadcastTask */
 }
 
 /* USER CODE BEGIN Header_StartDebugTask */
