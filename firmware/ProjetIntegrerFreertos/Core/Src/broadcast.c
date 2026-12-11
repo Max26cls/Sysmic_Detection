@@ -180,3 +180,160 @@ int Broadcast_Envoyer(void)
     osMutexRelease(s_mutex);   /* on rend LwIP aux autres tâches */
     return resultat;
 }
+
+/* ===================== Écoute des présences ===================== */
+
+static struct udp_pcb    *s_pcbEcoute  = NULL;  /* prise UDP qui reçoit    */
+static osMessageQueueId_t s_queue      = NULL;  /* callback -> tâche       */
+static osMutexId_t        s_tableMutex = NULL;  /* protège s_table         */
+static Noeud_t            s_table[NB_NOEUDS_MAX];
+
+/* Appelée par LwIP à chaque paquet reçu sur le port 12345.
+   ATTENTION : elle tourne dans defaultTask, qui tient déjà lwipMutex.
+   Donc : pas de mutex, pas de debug, pas d'attente. On copie, on met
+   dans la queue, on libère le pbuf, c'est tout. */
+static void Ecoute_Recevoir(void *arg, struct udp_pcb *pcb, struct pbuf *p,
+                            const ip_addr_t *addr, u16_t port)
+{
+    MessageListenning_t msg;
+    u16_t n;
+
+    (void)arg; (void)pcb; (void)port;   /* pas utilisés */
+    if (p == NULL) return;
+
+    if (addr != NULL && s_queue != NULL) {
+        msg.ipSource = ip4_addr_get_u32(ip_2_ip4(addr));
+        /* copie le JSON (même s'il est en plusieurs morceaux de pbuf) */
+        n = pbuf_copy_partial(p, msg.texte, (u16_t)(LISTEN_TEXTE_MAX - 1U), 0U);
+        msg.texte[n] = '\0';
+        (void)osMessageQueuePut(s_queue, &msg, 0U, 0U);  /* timeout 0 */
+    }
+    pbuf_free(p);   /* TOUJOURS, sinon la mémoire de LwIP se remplit */
+}
+
+/* Lit la valeur de "id" dans le JSON : ..."id":"nucleo-07"... -> nucleo-07 */
+static void Ecoute_LireId(const char *texte, char *id, size_t taille)
+{
+    const char *p = strstr(texte, "\"id\"");
+    size_t i = 0U;
+
+    id[0] = '\0';
+    if (p == NULL) return;
+    p = strchr(p + 4, ':');      /* le ':' après "id"           */
+    if (p == NULL) return;
+    p = strchr(p, '"');          /* le guillemet qui ouvre la valeur */
+    if (p == NULL) return;
+    p++;
+    while (p[i] != '\0' && p[i] != '"' && i < (taille - 1U)) {
+        id[i] = p[i];
+        i++;
+    }
+    id[i] = '\0';
+}
+
+int Ecoute_Init(osMutexId_t lwipMutex, osMessageQueueId_t queue)
+{
+    if (lwipMutex == NULL || queue == NULL) return BROADCAST_ERR_INIT;
+    s_queue = queue;
+
+    if (s_tableMutex == NULL) {
+        s_tableMutex = osMutexNew(NULL);
+        if (s_tableMutex == NULL) return BROADCAST_ERR_INIT;
+        memset(s_table, 0, sizeof(s_table));   /* table vide au départ */
+    }
+
+    osMutexAcquire(lwipMutex, osWaitForever);
+    s_pcbEcoute = udp_new();
+    if (s_pcbEcoute != NULL) {
+        ip_set_option(s_pcbEcoute, SOF_BROADCAST);
+        /* écoute sur toutes nos adresses, port 12345 */
+        if (udp_bind(s_pcbEcoute, IP_ADDR_ANY, BROADCAST_PORT) == ERR_OK) {
+            udp_recv(s_pcbEcoute, Ecoute_Recevoir, NULL);
+        } else {
+            udp_remove(s_pcbEcoute);
+            s_pcbEcoute = NULL;
+        }
+    }
+    osMutexRelease(lwipMutex);
+
+    return (s_pcbEcoute != NULL) ? BROADCAST_OK : BROADCAST_ERR_INIT;
+}
+
+int Ecoute_TraiterMessage(const MessageListenning_t *msg, Noeud_t *noeud)
+{
+    char id[NOEUD_ID_MAX];
+    int i;
+    int trouve = -1;     /* case où est déjà cette IP */
+    int libre  = -1;     /* première case libre       */
+    int resultat;
+    uint32_t maintenant = osKernelGetTickCount();
+
+    if (msg == NULL || s_tableMutex == NULL) return BROADCAST_ERR_INIT;
+
+    /* On ignore nos propres messages et tout ce qui n'est pas une présence */
+    if (msg->ipSource == ip4_addr_get_u32(netif_ip4_addr(&gnetif))) return ECOUTE_IGNORE;
+    if (strstr(msg->texte, "\"presence\"") == NULL) return ECOUTE_IGNORE;
+
+    Ecoute_LireId(msg->texte, id, sizeof(id));
+
+    osMutexAcquire(s_tableMutex, osWaitForever);
+
+    for (i = 0; i < (int)NB_NOEUDS_MAX; i++) {
+        if (s_table[i].actif && s_table[i].ip == msg->ipSource) { trouve = i; break; }
+        if (!s_table[i].actif && libre < 0) libre = i;
+    }
+
+    if (trouve >= 0) {
+        resultat = ECOUTE_MAJ;
+    } else if (libre >= 0) {
+        trouve = libre;
+        s_table[trouve].ip    = msg->ipSource;
+        s_table[trouve].actif = 1U;
+        resultat = ECOUTE_NOUVEAU;
+    } else {
+        resultat = ECOUTE_ERR_PLEIN;
+    }
+
+    if (trouve >= 0) {
+        s_table[trouve].dernierTick = maintenant;
+        snprintf(s_table[trouve].id, NOEUD_ID_MAX, "%s", id);
+        if (noeud != NULL) *noeud = s_table[trouve];
+    }
+
+    osMutexRelease(s_tableMutex);
+    return resultat;
+}
+
+int Table_Purger(Noeud_t *retires, int max)
+{
+    int i, nb = 0;
+    uint32_t maintenant = osKernelGetTickCount();
+
+    if (s_tableMutex == NULL) return 0;
+
+    osMutexAcquire(s_tableMutex, osWaitForever);
+    for (i = 0; i < (int)NB_NOEUDS_MAX; i++) {
+        /* soustraction en uint32_t : reste juste même si le compteur repart à 0 */
+        if (s_table[i].actif && (maintenant - s_table[i].dernierTick) > NOEUD_TIMEOUT_MS) {
+            s_table[i].actif = 0U;
+            if (retires != NULL && nb < max) retires[nb] = s_table[i];
+            nb++;
+        }
+    }
+    osMutexRelease(s_tableMutex);
+    return nb;
+}
+
+int Table_Copier(Noeud_t *dest, int max)
+{
+    int i, nb = 0;
+
+    if (dest == NULL || s_tableMutex == NULL) return 0;
+
+    osMutexAcquire(s_tableMutex, osWaitForever);
+    for (i = 0; i < (int)NB_NOEUDS_MAX && nb < max; i++) {
+        if (s_table[i].actif) dest[nb++] = s_table[i];
+    }
+    osMutexRelease(s_tableMutex);
+    return nb;
+}

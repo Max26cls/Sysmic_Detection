@@ -26,7 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "broadcast.h"
-#include "lwip.h"
+#include "lwip/ip4_addr.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -905,11 +905,53 @@ void StartDebugTask(void *argument)
 void StartListenningTask(void *argument)
 {
   /* USER CODE BEGIN StartListenningTask */
-  /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
+	  MessageListenning_t msg;
+	  Noeud_t noeud;
+	  Noeud_t retires[NB_NOEUDS_MAX];
+	  ip4_addr_t ip;
+	  char ipTexte[16];
+	  char buf[80];
+	  int r, nb, i;
+
+	  /* Attend que LwIP soit prêt */
+	  osEventFlagsWait(etatSysteme, RESEAU_PRET, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
+
+	  while (Ecoute_Init(lwipMutex, listenningQueueHandle) != BROADCAST_OK)
+	  {
+	    Debug_EnvoyerMessage("listenTask", "Erreur init ecoute UDP");
+	    osDelay(1000);
+	  }
+	  Debug_EnvoyerMessage("listenTask", "Ecoute des presences demarree");
+
+	  for(;;)
+	  {
+	    /* Attend un message au plus 1 s (puis purge quand même) */
+	    if (osMessageQueueGet(listenningQueueHandle, &msg, NULL, LISTEN_QUEUE_TIMEOUT_MS) == osOK)
+	    {
+	      r = Ecoute_TraiterMessage(&msg, &noeud);
+	      if (r == ECOUTE_NOUVEAU)
+	      {
+	        ip4_addr_set_u32(&ip, noeud.ip);
+	        ip4addr_ntoa_r(&ip, ipTexte, sizeof(ipTexte));
+	        snprintf(buf, sizeof(buf), "Nouveau noeud %s (%s)", ipTexte, noeud.id);
+	        Debug_EnvoyerMessage("listenTask", buf);
+	      }
+	      else if (r == ECOUTE_ERR_PLEIN)
+	      {
+	        Debug_EnvoyerMessage("listenTask", "Table pleine, noeud ignore");
+	      }
+	    }
+
+	    /* Retire les cartes muettes depuis 1 min 30 */
+	    nb = Table_Purger(retires, NB_NOEUDS_MAX);
+	    for (i = 0; i < nb && i < (int)NB_NOEUDS_MAX; i++)
+	    {
+	      ip4_addr_set_u32(&ip, retires[i].ip);
+	      ip4addr_ntoa_r(&ip, ipTexte, sizeof(ipTexte));
+	      snprintf(buf, sizeof(buf), "Noeud %s (%s) retire (muet 90 s)", ipTexte, retires[i].id);
+	      Debug_EnvoyerMessage("listenTask", buf);
+	    }
+	  }
   /* USER CODE END StartListenningTask */
 }
 
