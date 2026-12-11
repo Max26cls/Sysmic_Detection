@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "cmsis_os.h"
+#include "lwip.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -102,6 +103,18 @@ const osThreadAttr_t debugTask_attributes = {
   .stack_size = 256 * 4,
   .priority = (osPriority_t) osPriorityBelowNormal,
 };
+/* Definitions for listenningTask */
+osThreadId_t listenningTaskHandle;
+const osThreadAttr_t listenningTask_attributes = {
+  .name = "listenningTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for listenningQueue */
+osMessageQueueId_t listenningQueueHandle;
+const osMessageQueueAttr_t listenningQueue_attributes = {
+  .name = "listenningQueue"
+};
 /* USER CODE BEGIN PV */
 static osEventFlagsId_t etatSysteme;
 static osSemaphoreId_t btnSem;
@@ -132,6 +145,7 @@ void StartAquisitionTask(void *argument);
 void StartHeartbeatTask(void *argument);
 void StartBroadcastTask(void *argument);
 void StartDebugTask(void *argument);
+void StartListenningTask(void *argument);
 
 /* USER CODE BEGIN PFP */
 static void Debug_EnvoyerMessage(const char *source, const char *texte);
@@ -252,6 +266,10 @@ int main(void)
   /* USER CODE BEGIN RTOS_TIMERS */
   /* USER CODE END RTOS_TIMERS */
 
+  /* Create the queue(s) */
+  /* creation of listenningQueue */
+  listenningQueueHandle = osMessageQueueNew (8, sizeof(MessageListenning_t), &listenningQueue_attributes);
+
   /* USER CODE BEGIN RTOS_QUEUES */
   debugQueue = osMessageQueueNew(DEBUG_QUEUE_LEN, sizeof(DebugMsg_t), NULL);
   if (debugQueue == NULL)
@@ -278,6 +296,9 @@ int main(void)
 
   /* creation of debugTask */
   debugTaskHandle = osThreadNew(StartDebugTask, NULL, &debugTask_attributes);
+
+  /* creation of listenningTask */
+  listenningTaskHandle = osThreadNew(StartListenningTask, NULL, &listenningTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* USER CODE END RTOS_THREADS */
@@ -872,6 +893,24 @@ void StartDebugTask(void *argument)
     }
   }
   /* USER CODE END StartDebugTask */
+}
+
+/* USER CODE BEGIN Header_StartListenningTask */
+/**
+* @brief Function implementing the listenningTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartListenningTask */
+void StartListenningTask(void *argument)
+{
+  /* USER CODE BEGIN StartListenningTask */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END StartListenningTask */
 }
 
  /* MPU Configuration */
