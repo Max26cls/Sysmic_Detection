@@ -27,7 +27,6 @@
 #include <stdio.h>
 #include <string.h>
 //#include "broadcast.h"
-#include "lwip/ip4_addr.h"
 
 /* USER CODE END Includes */
 
@@ -69,19 +68,19 @@ osThreadId broadcastTaskHandle;
 osThreadId debugTaskHandle;
 osThreadId listenTaskHandle;
 osMessageQId debugQueueHandle;
+uint8_t debugQueueBuffer[ 16 * sizeof( DebugMsg_t ) ];
+osStaticMessageQDef_t debugQueueControlBlock;
 osSemaphoreId semBoutonHandle;
 osStaticSemaphoreDef_t semBoutonControlBlock;
-/* USER CODE BEGIN PV */
 
-static SemaphoreHandle_t btnSem;       /* bouton (interruption) -> masterTask */
-static QueueHandle_t     debugQueue;   /* toutes les tâches -> debugTask      */
+/* USER CODE BEGIN PV */
 
 static volatile uint8_t systemeEnMarche = 0U;   /* écrit par masterTask  */
 static volatile uint8_t reseauPret      = 0U;   /* écrit par defaultTask */
 
 static uint16_t          adcBuffer[ADC_NB_VOIES];
 static volatile uint8_t  dmaConvComplete = 0U;
-static volatile uint32_t nbConvDma       = 0U; // afficher conv=… dans debug, prouver 100 Mesures/seconde
+static volatile uint32_t nbConvDma       = 0U;
 
 /* USER CODE END PV */
 
@@ -120,7 +119,7 @@ static void Debug_EnvoyerMessage(const char *source, const char *texte)
 
   snprintf(msg.source, sizeof(msg.source), "%s", source);
   snprintf(msg.texte,  sizeof(msg.texte),  "%s", texte);
-  xQueueSend(debugQueue, &msg, 0);
+  xQueueSend(debugQueueHandle, &msg, 0);
 }
 
 /* USER CODE END 0 */
@@ -184,7 +183,7 @@ int main(void)
 
   /* Create the queue(s) */
   /* definition and creation of debugQueue */
-  osMessageQDef(debugQueue, 16, DebugMsg_t);
+  osMessageQStaticDef(debugQueue, 16, DebugMsg_t, debugQueueBuffer, &debugQueueControlBlock);
   debugQueueHandle = osMessageCreate(osMessageQ(debugQueue), NULL);
 
   /* USER CODE BEGIN RTOS_QUEUES */
@@ -559,23 +558,31 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* Bouton B1 : réveille masterTask.
+   Dans une interruption, on utilise toujours la version ...FromISR. */
+
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-  if (GPIO_Pin == USER_Btn_Pin && btnSem != NULL)
+  BaseType_t reveil = pdFALSE;
+
+  if (GPIO_Pin == USER_Btn_Pin)
   {
-    osSemaphoreRelease(btnSem);
+    xSemaphoreGiveFromISR(semBoutonHandle, &reveil);
+    portYIELD_FROM_ISR(reveil);   /* bascule tout de suite sur masterTask si besoin */
   }
 }
 
+/* Fin d'un transfert DMA (X, Y, Z convertis) : 100 fois par seconde */
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
   if (hadc->Instance == ADC1)
   {
-    HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
     nbConvDma++;
     dmaConvComplete = 1U;
   }
 }
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -590,16 +597,18 @@ void StartDefaultTask(void const * argument)
   /* init code for LWIP */
   MX_LWIP_Init();
   /* USER CODE BEGIN 5 */
-  Debug_EnvoyerMessage("defaultTask", "LWIP initialise");
-   osEventFlagsSet(etatSysteme, RESEAU_PRET);   /* LwIP est prêt */
+  Debug_EnvoyerMessage("defaultTask", "LwIP initialise");
+  reseauPret = 1U;   /* les tâches réseau peuvent démarrer */
+
+  vTaskDelete(NULL); // travail terminé : la tâche se supprime elle-même
 
    for(;;)
    {
-     osMutexAcquire(lwipMutex, osWaitForever);  /* LwIP à nous seuls  */
-     MX_LWIP_Process();       /* lit les trames reçues, répond au ping */
-     osMutexRelease(lwipMutex);                 /* on le rend         */
-     osDelay(5);                                /* toutes les 5 ms    */
+
+	  osDelay(1000);   /* LwIP tourne dans sa propre tâche : rien à faire ici */
+
    }
+
   /* USER CODE END 5 */
 }
 
@@ -615,21 +624,20 @@ void StartMasterTask(void const * argument)
   /* USER CODE BEGIN StartMasterTask */
   for (;;)
   {
-    if (osSemaphoreAcquire(btnSem, osWaitForever) == osOK)
-    {
-      if ((osEventFlagsGet(etatSysteme) & SYSTEME_EN_MARCHE) == 0)
-      {
-        osEventFlagsSet(etatSysteme, SYSTEME_EN_MARCHE);
-        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);
-        Debug_EnvoyerMessage("masterTask", "Systeme en marche");
-      }
-      else
-      {
-        osEventFlagsClear(etatSysteme, SYSTEME_EN_MARCHE);
-        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);
-        Debug_EnvoyerMessage("masterTask", "Systeme en pause");
-      }
-    }
+	  xSemaphoreTake(semBoutonHandle, portMAX_DELAY);   /* dort jusqu'à un appui sur B1 */
+
+	      if (systemeEnMarche == 0U)
+	      {
+	        systemeEnMarche = 1U;
+	        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET);   /* LED rouge éteinte */
+	        Debug_EnvoyerMessage("masterTask", "Systeme en marche");
+	      }
+	      else
+	      {
+	        systemeEnMarche = 0U;
+	        HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);     /* LED rouge allumée */
+	        Debug_EnvoyerMessage("masterTask", "Systeme en pause");
+	      }
   }
   /* USER CODE END StartMasterTask */
 }
@@ -643,60 +651,40 @@ void StartMasterTask(void const * argument)
 /* USER CODE END Header_StartAquisitionTask */
 void StartAquisitionTask(void const * argument)
 {
-  /* USER CODE BEGIN StartAquisitionTask */
-  uint8_t dmaActif = 0U;
-  uint32_t lastLogTick = 0U;
-  char buf[80];
+	/* USER CODE BEGIN StartAquisitionTask */
+	  uint16_t x = 0U, y = 0U, z = 0U;
+	  uint32_t dernierLog = xTaskGetTickCount();
+	  char buf[80];
 
-  for (;;)
-  {
-    osEventFlagsWait(etatSysteme, SYSTEME_EN_MARCHE, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
+	  /* Démarre une seule fois : TIM2 déclenche l'ADC à 100 Hz,
+	     le DMA (circulaire) remplit adcBuffer en continu */
+	  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adcBuffer, ADC_NB_VOIES);
+	  HAL_TIM_Base_Start(&htim2);
+	  Debug_EnvoyerMessage("acquisition", "ADC 100 Hz demarre");
 
-    if (dmaActif == 0U)
-    {
-      dmaConvComplete = 0U;
-      if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adcBuffer, ADC_NB_VOIES) == HAL_OK)
-      {
-        HAL_TIM_Base_Start(&htim2);
-        dmaActif = 1U;
-        lastLogTick = osKernelGetTickCount();
-        Debug_EnvoyerMessage("acquisitionTask", "Acquisition DMA 100 Hz demarree");
-      }
-    }
+	  for (;;)
+	  {
+	    /* On ne lit les mesures que si le système est en marche */
+	    if ((systemeEnMarche != 0U) && (dmaConvComplete != 0U))
+	    {
+	      dmaConvComplete = 0U;
+	      x = adcBuffer[0];
+	      y = adcBuffer[1];
+	      z = adcBuffer[2];
 
-    while ((osEventFlagsGet(etatSysteme) & SYSTEME_EN_MARCHE) != 0U)
-    {
-      if (dmaConvComplete != 0U)
-      {
-        dmaConvComplete = 0U;
-        dernierAx = adcBuffer[0];
-        dernierAy = adcBuffer[1];
-        dernierAz = adcBuffer[2];
-      }
+	      /* Affichage 1 fois par seconde (1 tick = 1 ms) */
+	      if ((xTaskGetTickCount() - dernierLog) >= 1000U)
+	      {
+	        dernierLog = xTaskGetTickCount();
+	        snprintf(buf, sizeof(buf), "X=%u Y=%u Z=%u conv=%lu",
+	                 (unsigned)x, (unsigned)y, (unsigned)z, (unsigned long)nbConvDma);
+	        Debug_EnvoyerMessage("acquisition", buf);
+	      }
+	    }
 
-      if ((osKernelGetTickCount() - lastLogTick) >= 1000U)
-      {
-        lastLogTick = osKernelGetTickCount();
-        snprintf(buf, sizeof(buf), "X=%u Y=%u Z=%u conv=%lu",
-                 (unsigned int)dernierAx,
-                 (unsigned int)dernierAy,
-                 (unsigned int)dernierAz,
-                 (unsigned long)nbConvDma);
-        Debug_EnvoyerMessage("acquisitionTask", buf);
-      }
-
-      osDelay(5);
-    }
-
-    if (dmaActif != 0U)
-    {
-      HAL_TIM_Base_Stop(&htim2);
-      HAL_ADC_Stop_DMA(&hadc1);
-      dmaActif = 0U;
-      Debug_EnvoyerMessage("acquisitionTask", "Acquisition DMA arretee");
-    }
-  }
-  /* USER CODE END StartAquisitionTask */
+	    osDelay(5);   /* 5 ms < 10 ms entre deux mesures : aucune perdue */
+	  }
+	  /* USER CODE END StartAquisitionTask */
 }
 
 /* USER CODE BEGIN Header_StartHeartbeatTask */
@@ -735,47 +723,12 @@ void StartHeartbeatTask(void const * argument)
 /* USER CODE END Header_StartBroadcastTask */
 void StartBroadcastTask(void const * argument)
 {
-  /* USER CODE BEGIN StartBroadcastTask */
-	  int initFait = 0;
-	  char buf[48];
-
-	  for(;;)
+	  /* USER CODE BEGIN StartBroadcastTask */
+	  for (;;)
 	  {
-	    /* Attend LwIP prêt ET système en marche */
-	    osEventFlagsWait(etatSysteme, RESEAU_PRET | SYSTEME_EN_MARCHE,
-	                     osFlagsWaitAll | osFlagsNoClear, osWaitForever);
-
-	    if (!initFait) {
-	      if (Broadcast_Init(lwipMutex) != BROADCAST_OK) {
-	        Debug_EnvoyerMessage("broadcastTask", "Erreur creation PCB UDP");
-	        osDelay(1000);
-	        continue;
-	      }
-	      initFait = 1;
-	    }
-
-	    uint32_t prochainEnvoi = osKernelGetTickCount();
-
-	    while ((osEventFlagsGet(etatSysteme) & SYSTEME_EN_MARCHE) != 0U)
-	    {
-	      int r = Broadcast_Envoyer();
-
-	      if (r == BROADCAST_ERR_LIEN) {
-	        Debug_EnvoyerMessage("broadcastTask", "Cable debranche, nouvel essai dans 1 s");
-	        osDelay(1000);
-	        prochainEnvoi = osKernelGetTickCount();
-	        continue;
-	      }
-
-	      snprintf(buf, sizeof(buf), r == BROADCAST_OK ? "Presence envoyee"
-	                                                   : "Erreur envoi (%d)", r);
-	      Debug_EnvoyerMessage("broadcastTask", buf);
-
-	      prochainEnvoi += BROADCAST_PERIODE_MS;
-	      osDelayUntil(prochainEnvoi);     /* 30 s pile, sans dérive */
-	    }
+	    osDelay(1000);   /* provisoire : réécrite en netconn après */
 	  }
-  /* USER CODE END StartBroadcastTask */
+	  /* USER CODE END StartBroadcastTask */
 }
 
 /* USER CODE BEGIN Header_StartDebugTask */
@@ -787,24 +740,25 @@ void StartBroadcastTask(void const * argument)
 /* USER CODE END Header_StartDebugTask */
 void StartDebugTask(void const * argument)
 {
-  /* USER CODE BEGIN StartDebugTask */
-  DebugMsg_t msg;
-  char ligne[112];
+	 /* USER CODE BEGIN StartDebugTask */
+	  DebugMsg_t msg;
+	  char ligne[120];
+	  const char titre[] = "\r\n--- Debug UART demarre ---\r\n";
 
-  UART_EnvoyerLigne("\r\n--- Debug UART demarre ---\r\n");
+	  HAL_UART_Transmit(&huart3, (uint8_t *)titre, strlen(titre), 100);
 
-  for(;;)
-  {
-    if (osMessageQueueGet(debugQueue, &msg, NULL, osWaitForever) == osOK)
-    {
-      snprintf(ligne, sizeof(ligne), "[%lu ms][%s] %s\r\n",
-               (unsigned long)osKernelGetTickCount(),
-               msg.source,
-               msg.texte);
-      UART_EnvoyerLigne(ligne);
-    }
-  }
-  /* USER CODE END StartDebugTask */
+	  for (;;)
+	  {
+	    /* Attend un message des autres tâches (bloquée tant que la queue est vide) */
+	    xQueueReceive(debugQueueHandle, &msg, portMAX_DELAY);
+
+	    snprintf(ligne, sizeof(ligne), "[%lu ms][%s] %s\r\n",
+	             (unsigned long)xTaskGetTickCount(), msg.source, msg.texte);
+
+	    /* Seule tâche qui touche l'UART : pas besoin de mutex */
+	    HAL_UART_Transmit(&huart3, (uint8_t *)ligne, strlen(ligne), 100);
+	  }
+	  /* USER CODE END StartDebugTask */
 }
 
 /* USER CODE BEGIN Header_StartListenTask */
@@ -820,7 +774,7 @@ void StartListenTask(void const * argument)
   /* Infinite loop */
   for(;;)
   {
-    osDelay(1);
+    osDelay(1000);
   }
   /* USER CODE END StartListenTask */
 }
