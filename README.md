@@ -22,21 +22,21 @@ Une attention particulière sera portée à la **modularité du code**, à la r�
 
 ## 2. Fonctionnalités à implémenter
 
-- [ ] Configuration des périphériques dans STM32CubeIDE.
-- [ ] Mise en place de FreeRTOS.
-- [ ] Implémentation de la tâche maître.
-- [ ] Acquisition des trois axes de l'accéléromètre ADXL335 par DMA.
-- [ ] Échantillonnage à une fréquence de 100 Hz.
-- [ ] Implémentation d'un heartbeat.
-- [ ] Gestion centralisée des messages de debug via UART.*cette tache sera peut etre pas presente, une autre technique de debug est envisagée.
-- [ ] Configuration de la communication Ethernet avec LwIP.
-- [ ] Envoi d'un message UDP broadcast toutes les 30 secondes.
+- [x] Configuration des périphériques dans STM32CubeIDE.
+- [x] Mise en place de FreeRTOS.
+- [x] Implémentation de la tâche maître.
+- [x] Acquisition des trois axes de l'accéléromètre ADXL335 par DMA.
+- [x] Échantillonnage à une fréquence de 100 Hz.
+- [x] Implémentation d'un heartbeat.
+- [x] Gestion centralisée des messages de debug via UART.
+- [x] Configuration de la communication Ethernet avec LwIP.
+- [x] Envoi d'un message UDP broadcast toutes les 30 secondes.
 - [ ] Tests unitaires des différents modules.
 - [ ] Intégration et validation globale de l'étape 1.
 
 ---
 
-## 2. Description des différentes Task de l'étape 1
+## 3. Description des différentes Task de l'étape 1
 
 ### 1. Tâche maître — MasterTask
 
@@ -63,7 +63,7 @@ Cette tâche sera responsable de l'acquisition des données provenant de l'accé
 - Démarrer et arrêter l'acquisition ADC avec DMA.
 - Utiliser un timer pour déclencher les conversions à une fréquence de 100 Hz.
 - Récupérer les valeurs des axes X, Y et Z.
-- Attendre la disponibilité des nouvelles données à l'aide d'un sémaphore ou d'une notification.
+- Vérifier toutes les 5 ms le drapeau dmaConvComplete, mis à 1 par l'interruption DMA (polling, sans perte car 5 ms < 10 ms).
 - Mettre les données acquises à disposition des autres modules.
 - Transmettre des informations de diagnostic à la tâche Debug.
 
@@ -82,7 +82,7 @@ Cette tâche permettra de vérifier visuellement que le programme est en cours d
 - Allumer, éteindre et inverser l'état de la LED.
 - Générer un clignotement périodique.
 - Utiliser les mécanismes de temporisation de FreeRTOS.
-- Respecter les instructions de démarrage et d'arrêt de la tâche maître.
+- Fonctionner en permanence, même en pause : si la LED clignote, FreeRTOS tourne.
 
 La période du heartbeat sera configurable afin de pouvoir être modifiée facilement.
 
@@ -90,25 +90,14 @@ La période du heartbeat sera configurable afin de pouvoir être modifiée facil
 
 ### 4. Tâche Debug (DebugTask)
 
-La tâche Debug aurait pour objectif de centraliser les messages
-de diagnostic provenant des différentes tâches du système
-et de les transmettre via UART.
+La tâche Debug centralise les messages de diagnostic des différentes tâches et les transmet sur l'UART (USART3, 115200 bauds, port COM virtuel du ST-LINK).
 
-Cependant, STM32CubeIDE propose des outils de diagnostic
-spécifiquement adaptés à FreeRTOS.
+**Fonctionnement :**
 
-Ces outils permettent notamment de :
-
-- Visualiser les différentes tâches et leurs états.
-- Vérifier les priorités des tâches.
-- Analyser l'utilisation de la mémoire Stack.
-- Analyser le temps d'exécution de chaque tâche.
-- Observer les sémaphores.
-- Observer les files de messages.
-- Visualiser les timers FreeRTOS.
-
-Nous étudierons la possibilité d'exploiter ces outils afin
-de faciliter le développement et le diagnostic du système.
+- Les tâches appellent `Debug_EnvoyerMessage()`, qui dépose le message dans la queue `debugQueue`.
+- La tâche Debug attend un message dans la queue, puis l'affiche sous la forme `[temps ms][tâche] message`.
+- Seule cette tâche utilise l'UART (tâche *gatekeeper*) : les messages ne se mélangent jamais et aucun mutex n'est nécessaire.
+- Sa priorité basse garantit que l'affichage ne ralentit pas l'acquisition ni le réseau.
 
 
 **Documentation :**
@@ -131,7 +120,7 @@ La communication reposera sur le protocole UDP et sur l'utilisation de la biblio
 - Envoi du message vers l'adresse broadcast du réseau.
 - Répétition de l'envoi toutes les 30 secondes.
 - Gestion des erreurs de transmission.
-- Transmission des informations de diagnostic à la tâche Debug, si celle-ci est conservée.
+- Transmission des informations de diagnostic à la tâche Debug
 - Démarrage et arrêt des envois sur instruction de la tâche maître.
 
 **Configuration réseau :**
@@ -176,7 +165,7 @@ Le message envoyé périodiquement devra respecter la structure JSON définie da
 
 ---
 
-## Configuration matérielle et logicielle — STM32CubeMX
+## 4 Configuration matérielle et logicielle — STM32CubeMX
 
 ### 1. Configuration des horloges (Clock Configuration)
 
@@ -320,9 +309,7 @@ L'utilisation du format Half Word permet de stocker les résultats ADC de 12 bit
 
 L'interruption DMA permettra de signaler la disponibilité des nouvelles données à la tâche d'acquisition.
 
-La synchronisation entre l'interruption et la tâche FreeRTOS pourra être réalisée à l'aide d'un sémaphore ou d'une notification.
-
-La compatibilité de la priorité d'interruption avec la configuration FreeRTOS devra être vérifiée.
+Le callback HAL_ADC_ConvCpltCallbackmet le drapeaudmaConvComplete à 1. La priorité 5 est compatible avec FreeRTOS
 
 ![Configuration des interruptions DMA](images/dma_interrupt.png)
 
@@ -396,13 +383,59 @@ flowchart LR
 
 ---
 
-### 6. Configuration de l'UART
 
-### 7. Configuration Ethernet
+### 6. Configuration Ethernet
+La carte NUCLEO-F767ZI intègre un PHY Ethernet **LAN8742**, relié au microcontrôleur en mode **RMII** 
 
-### 8. Configuration de LwIP
+| Paramètre | Configuration |
+|---|---|
+| Mode | RMII |
+| PHY | LAN8742 (adresse PHY : 0) |
+| Ethernet MAC Address | `00:80:E1:00:00:05` |
+| Tx Descriptor Length | 4 |
+| Rx Descriptor Length | 4 |
+| Rx Buffers Length | 1536 octets |
+| Rx Mode | Interrupt Mode |
 
-### 9. Configuration de FreeRTOS
+L'adresse MAC doit être **unique pour chaque carte** du réseau
+
+Les descripteurs sont des petites zones mémoire qui décrivent chaque trame à envoyer (Tx) ou reçue (Rx). Un buffer de 1536 octets peut contenir une trame Ethernet complète (1518 octets maximum).
+
+En mode *Interrupt*, le contrôleur Ethernet déclenche une interruption à chaque trame reçue.
+
+![Configuration Ethernet](images/eth_parameters.png)
+
+### 7. Configuration de LwIP
+
+LwIP (*lightweight IP*) est la pile TCP/IP utilisée pour communiquer sur le réseau Ethernet.
+
+| Paramètre | Configuration |
+|---|---|
+| Version | LwIP 2.1.2 |
+| DHCP | Désactivé (adresse IP statique) |
+| IP_ADDRESS | `192.168.1.7` |
+| NETMASK_ADDRESS | `255.255.255.240` (/28) |
+| GATEWAY_ADDRESS | `192.168.1.1` |
+| WITH_RTOS | Désactivé |
+| LWIP_ICMP | Activé (la carte répond au ping) |
+| LWIP_UDP | Activé (messages de présence) |
+| LWIP_TCP | Activé (échange des données à l'étape 2) |
+
+![Configuration générale de LwIP](images/lwip_general_settings.png)
+
+Le driver du PHY est choisi dans l'onglet *Platform Settings* :
+
+![Driver PHY LwIP](images/lwip_platform_settings.png)
+
+> [!NOTE]
+> LwIP est configuré **sans RTOS** (`WITH_RTOS` désactivé, mode NO_SYS). Ce paramètre est calculé automatiquement par CubeMX : LwIP ayant été activé avant FreeRTOS, il est resté désactivé. Deux conséquences pour l'étape 1 :
+> - la pile ne tourne que si `MX_LWIP_Process()` est appelé régulièrement : c'est le rôle de `defaultTask`, toutes les 5 ms ;
+> - LwIP n'est pas protégé contre plusieurs tâches : chaque tâche qui l'utilise doit d'abord prendre le mutex `lwipMutex`.
+
+> [!IMPORTANT]
+> **Évolution prévue pour l'étape 2 :** LwIP sera reconfiguré **avec FreeRTOS** (`WITH_RTOS` activé) afin d'utiliser l'API **netconn**. Cette API bloquante simplifie fortement l'écriture du serveur et du client TCP. LwIP disposant alors de sa propre tâche, `defaultTask` et `lwipMutex` ne seront plus nécessaires.
+
+### 8. Configuration de FreeRTOS
 FreeRTOS est utilisé afin de permettre l'exécution concurrente des différentes fonctionnalités du système.
 
 #### Interface utilisée
@@ -425,6 +458,7 @@ Les différentes tâches ont été déclarées directement dans le fichier IOC.
 | heartbeatTask | Low | 256 | 1024 |
 | broadcastTask | Normal | 512 | 2048 |
 | debugTask | Below Normal | 256 | 1024 |
+| listenningTask | Normal | 512 | ... |
 
 Toutes les tâches utilisent actuellement une allocation dynamique de la mémoire.
 
@@ -436,6 +470,7 @@ Toutes les tâches utilisent actuellement une allocation dynamique de la mémoir
 - **DebugTask :** priorité inférieure à la normale afin de limiter l'impact des transmissions UART sur les autres tâches.
 - **HeartbeatTask :** priorité basse, cette tâche n'étant pas critique pour l'acquisition.
 - **DefaultTask :** priorité normale pour les opérations d'initialisation, notamment celles associées à LwIP.
+- **ListenningTask :** priorité normale, au même niveau que les autres tâches réseau. Les messages de présence arrivent toutes les 30 secondes, un léger retard de traitement n'a donc aucune conséquence, et la tâche ne doit pas retarder l'acquisition.
 
 La tâche Broadcast dispose actuellement d'une stack plus importante en raison des opérations de communication réseau et de création des messages JSON.
 
@@ -469,19 +504,49 @@ L'activation de ces fonctions permet leur utilisation lors du développement et 
 
 *Figure 10 – Configuration des fonctions disponibles dans FreeRTOS.*
 
+#### Paramètres avancés
+
+`USE_NEWLIB_REENTRANT` est activé : chaque tâche possède sa propre copie des données internes de la bibliothèque C. C'est nécessaire car plusieurs tâches utilisent `snprintf()` en même temps.
+
+![Paramètres avancés FreeRTOS](images/freertos_advanced_settings.png)
+
+*Figure – Paramètres avancés de FreeRTOS.*
+
 ---
 
 #### 9.1. Création des tâches
 
+Les tâches sont déclarées dans le fichier IOC. CubeMX génère leur création avec `osThreadNew()` dans `main.c`, avant le démarrage du scheduler (`osKernelStart()`). Le code de chaque tâche est écrit dans les sections `USER CODE` de sa fonction `StartXxxTask()`.
+
 #### 9.2. Priorités des tâches
+
+Voir le tableau et la justification ci-dessus. Règle suivie : plus une tâche a une contrainte de temps forte, plus sa priorité est haute.
 
 #### 9.3. Taille des stacks
 
+256 mots (1 Ko) suffisent pour les tâches simples. Les tâches réseau (`broadcastTask`, `listenningTask`) ont 512 mots (2 Ko) car elles manipulent des chaînes JSON. La fonction `uxTaskGetStackHighWaterMark` permet de vérifier la place restante.
+
 #### 9.4. Sémaphores et mécanismes de synchronisation
+
+| Outil | Nom | Rôle |
+|---|---|---|
+| Sémaphore binaire | `btnSem` | L'interruption du bouton réveille `masterTask`. |
+| Event flags | `etatSysteme` | `SYSTEME_EN_MARCHE` (mis par la tâche maître) et `RESEAU_PRET` (mis quand LwIP est prêt) : les tâches attendent ces drapeaux avant de démarrer. |
+| Mutex | `lwipMutex` | Une seule tâche à la fois utilise LwIP. |
 
 #### 9.5. Message Queue
 
-### 10. Configuration des outils de debug FreeRTOS
+| Queue | Taille | Rôle |
+|---|---|---|
+| `debugQueue` | 16 messages | Toutes les tâches y déposent leurs messages de debug. Seule `debugTask` écrit sur l'UART (tâche *gatekeeper*). |
+| `listenningQueue` | 8 messages | Le callback UDP y dépose chaque message de présence reçu, traité ensuite par `listenningTask`. |
+
+Le type des éléments (`MessageListenning_t`) doit être défini dans un en-tête inclus **avant** la création de la queue (ici `broadcast.h`).
+
+![Création d'une queue](images/freertos_queue.png)
+
+*Figure – Création d'une message queue dans CubeMX.*
+
 
 ## Fichiers
 
