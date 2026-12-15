@@ -26,7 +26,7 @@
 
 #include <stdio.h>
 #include <string.h>
-//#include "broadcast.h"
+#include "broadcast.h"
 
 /* USER CODE END Includes */
 
@@ -724,9 +724,33 @@ void StartHeartbeatTask(void const * argument)
 void StartBroadcastTask(void const * argument)
 {
 	  /* USER CODE BEGIN StartBroadcastTask */
+	  /* 1. Attend que LwIP soit initialisé par defaultTask */
+	  while (reseauPret == 0U)
+	  {
+	    osDelay(100);
+	  }
+
+	  /* 2. Crée la connexion UDP une seule fois */
+	  if (Broadcast_Init() != BROADCAST_OK)
+	  {
+	    Debug_EnvoyerMessage("broadcast", "Erreur creation netconn");
+	  }
+
+	  /* 3. Toutes les 30 s, si le système est en marche : message de présence */
 	  for (;;)
 	  {
-	    osDelay(1000);   /* provisoire : réécrite en netconn après */
+	    if (systemeEnMarche != 0U)
+	    {
+	      if (Broadcast_Envoyer() == BROADCAST_OK)
+	      {
+	        Debug_EnvoyerMessage("broadcast", "Presence envoyee");
+	      }
+	      else
+	      {
+	        Debug_EnvoyerMessage("broadcast", "Erreur envoi presence");
+	      }
+	    }
+	    osDelay(BROADCAST_PERIODE_MS);
 	  }
 	  /* USER CODE END StartBroadcastTask */
 }
