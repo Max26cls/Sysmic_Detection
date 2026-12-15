@@ -23,10 +23,12 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+
 #include <stdio.h>
 #include <string.h>
-#include "broadcast.h"
+//#include "broadcast.h"
 #include "lwip/ip4_addr.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -40,10 +42,8 @@ typedef struct
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SYSTEME_EN_MARCHE 1U
-#define RESEAU_PRET       2U
-#define ADC_NB_VOIES      3U
-#define DEBUG_QUEUE_LEN   16U
+#define ADC_NB_VOIES       3U    /* X, Y, Z                                */
+#define DEBUG_QUEUE_LEN    16U   /* 16 messages max en attente pour l'UART */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -61,73 +61,28 @@ UART_HandleTypeDef huart3;
 
 PCD_HandleTypeDef hpcd_USB_OTG_FS;
 
-/* Definitions for defaultTask */
-osThreadId_t defaultTaskHandle;
-const osThreadAttr_t defaultTask_attributes = {
-  .name = "defaultTask",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
-/* Definitions for masterTask */
-osThreadId_t masterTaskHandle;
-const osThreadAttr_t masterTask_attributes = {
-  .name = "masterTask",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t) osPriorityAboveNormal,
-};
-/* Definitions for acquisitionTask */
-osThreadId_t acquisitionTaskHandle;
-const osThreadAttr_t acquisitionTask_attributes = {
-  .name = "acquisitionTask",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t) osPriorityHigh,
-};
-/* Definitions for heartbeatTask */
-osThreadId_t heartbeatTaskHandle;
-const osThreadAttr_t heartbeatTask_attributes = {
-  .name = "heartbeatTask",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t) osPriorityLow,
-};
-/* Definitions for broadcastTask */
-osThreadId_t broadcastTaskHandle;
-const osThreadAttr_t broadcastTask_attributes = {
-  .name = "broadcastTask",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
-/* Definitions for debugTask */
-osThreadId_t debugTaskHandle;
-const osThreadAttr_t debugTask_attributes = {
-  .name = "debugTask",
-  .stack_size = 256 * 4,
-  .priority = (osPriority_t) osPriorityBelowNormal,
-};
-/* Definitions for listenningTask */
-osThreadId_t listenningTaskHandle;
-const osThreadAttr_t listenningTask_attributes = {
-  .name = "listenningTask",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
-/* Definitions for listenningQueue */
-osMessageQueueId_t listenningQueueHandle;
-const osMessageQueueAttr_t listenningQueue_attributes = {
-  .name = "listenningQueue"
-};
+osThreadId defaultTaskHandle;
+osThreadId masterTaskHandle;
+osThreadId acquisitionTaskHandle;
+osThreadId heartbeatTaskHandle;
+osThreadId broadcastTaskHandle;
+osThreadId debugTaskHandle;
+osThreadId listenTaskHandle;
+osMessageQId debugQueueHandle;
+osSemaphoreId semBoutonHandle;
+osStaticSemaphoreDef_t semBoutonControlBlock;
 /* USER CODE BEGIN PV */
-static osEventFlagsId_t etatSysteme;
-static osSemaphoreId_t btnSem;
-static osMessageQueueId_t debugQueue;
-static osMutexId_t uartMutex;
-static osMutexId_t lwipMutex;
 
-static uint16_t adcBuffer[ADC_NB_VOIES];
-static volatile uint8_t dmaConvComplete = 0U;
-static volatile uint16_t dernierAx = 0U;
-static volatile uint16_t dernierAy = 0U;
-static volatile uint16_t dernierAz = 0U;
-static volatile uint32_t nbConvDma = 0U;
+static SemaphoreHandle_t btnSem;       /* bouton (interruption) -> masterTask */
+static QueueHandle_t     debugQueue;   /* toutes les tâches -> debugTask      */
+
+static volatile uint8_t systemeEnMarche = 0U;   /* écrit par masterTask  */
+static volatile uint8_t reseauPret      = 0U;   /* écrit par defaultTask */
+
+static uint16_t          adcBuffer[ADC_NB_VOIES];
+static volatile uint8_t  dmaConvComplete = 0U;
+static volatile uint32_t nbConvDma       = 0U; // afficher conv=… dans debug, prouver 100 Mesures/seconde
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -139,63 +94,35 @@ static void MX_ADC1_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_USB_OTG_FS_PCD_Init(void);
 static void MX_TIM2_Init(void);
-void StartDefaultTask(void *argument);
-void StartMasterTask(void *argument);
-void StartAquisitionTask(void *argument);
-void StartHeartbeatTask(void *argument);
-void StartBroadcastTask(void *argument);
-void StartDebugTask(void *argument);
-void StartListenningTask(void *argument);
+void StartDefaultTask(void const * argument);
+void StartMasterTask(void const * argument);
+void StartAquisitionTask(void const * argument);
+void StartHeartbeatTask(void const * argument);
+void StartBroadcastTask(void const * argument);
+void StartDebugTask(void const * argument);
+void StartListenTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 static void Debug_EnvoyerMessage(const char *source, const char *texte);
-static void UART_EnvoyerLigne(const char *ligne);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* Dépose un message dans la queue de debug.
+   Timeout 0 : si la queue est pleine, le message est perdu,
+   mais la tâche qui appelle n'attend jamais. */
+
 static void Debug_EnvoyerMessage(const char *source, const char *texte)
 {
   DebugMsg_t msg;
 
-  if (debugQueue == NULL || source == NULL || texte == NULL)
-  {
-    return;
-  }
-
   snprintf(msg.source, sizeof(msg.source), "%s", source);
-  snprintf(msg.texte, sizeof(msg.texte), "%s", texte);
-  (void)osMessageQueuePut(debugQueue, &msg, 0U, 0U);
+  snprintf(msg.texte,  sizeof(msg.texte),  "%s", texte);
+  xQueueSend(debugQueue, &msg, 0);
 }
 
-static void UART_EnvoyerLigne(const char *ligne)
-{
-  size_t len;
-
-  if (ligne == NULL)
-  {
-    return;
-  }
-
-  len = strlen(ligne);
-  if (len == 0U)
-  {
-    return;
-  }
-
-  if (uartMutex != NULL)
-  {
-    if (osMutexAcquire(uartMutex, 100U) == osOK)
-    {
-      (void)HAL_UART_Transmit(&huart3, (uint8_t *)ligne, (uint16_t)len, 100U);
-      (void)osMutexRelease(uartMutex);
-    }
-  }
-  else
-  {
-    (void)HAL_UART_Transmit(&huart3, (uint8_t *)ligne, (uint16_t)len, 100U);
-  }
-}
 /* USER CODE END 0 */
 
 /**
@@ -239,77 +166,62 @@ int main(void)
 
   /* USER CODE END 2 */
 
-  /* Init scheduler */
-  osKernelInitialize();
-
   /* USER CODE BEGIN RTOS_MUTEX */
-  uartMutex = osMutexNew(NULL);
-  if (uartMutex == NULL)
-  {
-    Error_Handler();
-  }
-  lwipMutex = osMutexNew(NULL);
-  if (lwipMutex == NULL)
-  {
-    Error_Handler();
-  }
+
   /* USER CODE END RTOS_MUTEX */
 
+  /* Create the semaphores(s) */
+  /* definition and creation of semBouton */
+  osSemaphoreStaticDef(semBouton, &semBoutonControlBlock);
+  semBoutonHandle = osSemaphoreCreate(osSemaphore(semBouton), 1);
+
   /* USER CODE BEGIN RTOS_SEMAPHORES */
-  btnSem = osSemaphoreNew(1, 0, NULL);
-  if (btnSem == NULL)
-  {
-    Error_Handler();
-  }
+
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
   /* USER CODE END RTOS_TIMERS */
 
   /* Create the queue(s) */
-  /* creation of listenningQueue */
-  listenningQueueHandle = osMessageQueueNew (8, sizeof(MessageListenning_t), &listenningQueue_attributes);
+  /* definition and creation of debugQueue */
+  osMessageQDef(debugQueue, 16, DebugMsg_t);
+  debugQueueHandle = osMessageCreate(osMessageQ(debugQueue), NULL);
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  debugQueue = osMessageQueueNew(DEBUG_QUEUE_LEN, sizeof(DebugMsg_t), NULL);
-  if (debugQueue == NULL)
-  {
-    Error_Handler();
-  }
+
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
-  /* creation of defaultTask */
-  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+  /* definition and creation of defaultTask */
+  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 256);
+  defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
-  /* creation of masterTask */
-  masterTaskHandle = osThreadNew(StartMasterTask, NULL, &masterTask_attributes);
+  /* definition and creation of masterTask */
+  osThreadDef(masterTask, StartMasterTask, osPriorityAboveNormal, 0, 256);
+  masterTaskHandle = osThreadCreate(osThread(masterTask), NULL);
 
-  /* creation of acquisitionTask */
-  acquisitionTaskHandle = osThreadNew(StartAquisitionTask, NULL, &acquisitionTask_attributes);
+  /* definition and creation of acquisitionTask */
+  osThreadDef(acquisitionTask, StartAquisitionTask, osPriorityHigh, 0, 256);
+  acquisitionTaskHandle = osThreadCreate(osThread(acquisitionTask), NULL);
 
-  /* creation of heartbeatTask */
-  heartbeatTaskHandle = osThreadNew(StartHeartbeatTask, NULL, &heartbeatTask_attributes);
+  /* definition and creation of heartbeatTask */
+  osThreadDef(heartbeatTask, StartHeartbeatTask, osPriorityLow, 0, 256);
+  heartbeatTaskHandle = osThreadCreate(osThread(heartbeatTask), NULL);
 
-  /* creation of broadcastTask */
-  broadcastTaskHandle = osThreadNew(StartBroadcastTask, NULL, &broadcastTask_attributes);
+  /* definition and creation of broadcastTask */
+  osThreadDef(broadcastTask, StartBroadcastTask, osPriorityNormal, 0, 512);
+  broadcastTaskHandle = osThreadCreate(osThread(broadcastTask), NULL);
 
-  /* creation of debugTask */
-  debugTaskHandle = osThreadNew(StartDebugTask, NULL, &debugTask_attributes);
+  /* definition and creation of debugTask */
+  osThreadDef(debugTask, StartDebugTask, osPriorityBelowNormal, 0, 256);
+  debugTaskHandle = osThreadCreate(osThread(debugTask), NULL);
 
-  /* creation of listenningTask */
-  listenningTaskHandle = osThreadNew(StartListenningTask, NULL, &listenningTask_attributes);
+  /* definition and creation of listenTask */
+  osThreadDef(listenTask, StartListenTask, osPriorityNormal, 0, 512);
+  listenTaskHandle = osThreadCreate(osThread(listenTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* USER CODE END RTOS_THREADS */
-
-  /* USER CODE BEGIN RTOS_EVENTS */
-  etatSysteme = osEventFlagsNew(NULL);
-  if (etatSysteme == NULL)
-  {
-    Error_Handler();
-  }
-  /* USER CODE END RTOS_EVENTS */
 
   /* Start scheduler */
   osKernelStart();
@@ -673,7 +585,7 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
   * @retval None
   */
 /* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void *argument)
+void StartDefaultTask(void const * argument)
 {
   /* init code for LWIP */
   MX_LWIP_Init();
@@ -698,7 +610,7 @@ void StartDefaultTask(void *argument)
 * @retval None
 */
 /* USER CODE END Header_StartMasterTask */
-void StartMasterTask(void *argument)
+void StartMasterTask(void const * argument)
 {
   /* USER CODE BEGIN StartMasterTask */
   for (;;)
@@ -729,7 +641,7 @@ void StartMasterTask(void *argument)
 * @retval None
 */
 /* USER CODE END Header_StartAquisitionTask */
-void StartAquisitionTask(void *argument)
+void StartAquisitionTask(void const * argument)
 {
   /* USER CODE BEGIN StartAquisitionTask */
   uint8_t dmaActif = 0U;
@@ -794,7 +706,7 @@ void StartAquisitionTask(void *argument)
 * @retval None
 */
 /* USER CODE END Header_StartHeartbeatTask */
-void StartHeartbeatTask(void *argument)
+void StartHeartbeatTask(void const * argument)
 {
   /* USER CODE BEGIN StartHeartbeatTask */
   uint32_t beatCount = 0U;
@@ -821,7 +733,7 @@ void StartHeartbeatTask(void *argument)
 * @retval None
 */
 /* USER CODE END Header_StartBroadcastTask */
-void StartBroadcastTask(void *argument)
+void StartBroadcastTask(void const * argument)
 {
   /* USER CODE BEGIN StartBroadcastTask */
 	  int initFait = 0;
@@ -873,7 +785,7 @@ void StartBroadcastTask(void *argument)
 * @retval None
 */
 /* USER CODE END Header_StartDebugTask */
-void StartDebugTask(void *argument)
+void StartDebugTask(void const * argument)
 {
   /* USER CODE BEGIN StartDebugTask */
   DebugMsg_t msg;
@@ -895,64 +807,22 @@ void StartDebugTask(void *argument)
   /* USER CODE END StartDebugTask */
 }
 
-/* USER CODE BEGIN Header_StartListenningTask */
+/* USER CODE BEGIN Header_StartListenTask */
 /**
-* @brief Function implementing the listenningTask thread.
+* @brief Function implementing the listenTask thread.
 * @param argument: Not used
 * @retval None
 */
-/* USER CODE END Header_StartListenningTask */
-void StartListenningTask(void *argument)
+/* USER CODE END Header_StartListenTask */
+void StartListenTask(void const * argument)
 {
-  /* USER CODE BEGIN StartListenningTask */
-	  MessageListenning_t msg;
-	  Noeud_t noeud;
-	  Noeud_t retires[NB_NOEUDS_MAX];
-	  ip4_addr_t ip;
-	  char ipTexte[16];
-	  char buf[80];
-	  int r, nb, i;
-
-	  /* Attend que LwIP soit prêt */
-	  osEventFlagsWait(etatSysteme, RESEAU_PRET, osFlagsWaitAny | osFlagsNoClear, osWaitForever);
-
-	  while (Ecoute_Init(lwipMutex, listenningQueueHandle) != BROADCAST_OK)
-	  {
-	    Debug_EnvoyerMessage("listenTask", "Erreur init ecoute UDP");
-	    osDelay(1000);
-	  }
-	  Debug_EnvoyerMessage("listenTask", "Ecoute des presences demarree");
-
-	  for(;;)
-	  {
-	    /* Attend un message au plus 1 s (puis purge quand même) */
-	    if (osMessageQueueGet(listenningQueueHandle, &msg, NULL, LISTEN_QUEUE_TIMEOUT_MS) == osOK)
-	    {
-	      r = Ecoute_TraiterMessage(&msg, &noeud);
-	      if (r == ECOUTE_NOUVEAU)
-	      {
-	        ip4_addr_set_u32(&ip, noeud.ip);
-	        ip4addr_ntoa_r(&ip, ipTexte, sizeof(ipTexte));
-	        snprintf(buf, sizeof(buf), "Nouveau noeud %s (%s)", ipTexte, noeud.id);
-	        Debug_EnvoyerMessage("listenTask", buf);
-	      }
-	      else if (r == ECOUTE_ERR_PLEIN)
-	      {
-	        Debug_EnvoyerMessage("listenTask", "Table pleine, noeud ignore");
-	      }
-	    }
-
-	    /* Retire les cartes muettes depuis 1 min 30 */
-	    nb = Table_Purger(retires, NB_NOEUDS_MAX);
-	    for (i = 0; i < nb && i < (int)NB_NOEUDS_MAX; i++)
-	    {
-	      ip4_addr_set_u32(&ip, retires[i].ip);
-	      ip4addr_ntoa_r(&ip, ipTexte, sizeof(ipTexte));
-	      snprintf(buf, sizeof(buf), "Noeud %s (%s) retire (muet 90 s)", ipTexte, retires[i].id);
-	      Debug_EnvoyerMessage("listenTask", buf);
-	    }
-	  }
-  /* USER CODE END StartListenningTask */
+  /* USER CODE BEGIN StartListenTask */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1);
+  }
+  /* USER CODE END StartListenTask */
 }
 
  /* MPU Configuration */
