@@ -30,4 +30,24 @@ int Broadcast_Init(void);
 /* Construit le JSON de présence et l'envoie en broadcast. */
 int Broadcast_Envoyer(void);
 
+/* ===================== Écoute des présences ===================== */
+#include <stdint.h>
+#include "lwip/ip_addr.h"
+
+#define NB_NOEUDS_MAX      14       /* 14 IP possibles en /28              */
+#define NOEUD_TIMEOUT_MS   90000    /* carte retirée après 1 min 30 muette */
+
+/* Une case de la table des cartes détectées */
+typedef struct
+{
+	ip4_addr_t ip;            /* IP de la carte                     */
+	uint32_t   dernierTick;   /* heure (ms) de sa dernière présence */
+	uint8_t    actif;         /* 1 = case utilisée                  */
+} Noeud_t;
+
+void Ecoute_Init(void);
+int  Ecoute_Recevoir(ip4_addr_t *ip);   /* 1 = nouvelle carte, mise dans *ip   */
+int  Table_Purger(ip4_addr_t *ip);      /* 1 = une carte retirée, mise dans *ip */
+void Table_Vider(void);                 /* retire toutes les cartes             */
+
 #endif /* INC_BROADCAST_H_ */
