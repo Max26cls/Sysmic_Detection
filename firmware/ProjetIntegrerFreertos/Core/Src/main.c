@@ -51,7 +51,6 @@ typedef struct
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
-/* Traitement (étape 2) */
 #define MOY_GLISSANTE_N   10U       /* moyenne glissante sur 10 mesures      */
 #define FENETRE_RMS       100U      /* 100 mesures = 1 s à 100 Hz            */
 #define ADC_VERS_MV       (3300.0f / 4095.0f)   /* 12 bits, Vref = 3,3 V     */
@@ -61,6 +60,8 @@ typedef struct
 
 #define ADC_NB_VOIES       3U    /* X, Y, Z                                */
 #define DEBUG_QUEUE_LEN    16U   /* 16 messages max en attente pour l'UART */
+#define CLIENT_PERIODE_MS  60000U   /* synchronisation toutes les 60 s */
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -87,6 +88,7 @@ osThreadId debugTaskHandle;
 osThreadId listenTaskHandle;
 osThreadId traitementTaskHandle;
 osThreadId serveurTaskHandle;
+osThreadId clientTaskHandle;
 osMessageQId debugQueueHandle;
 uint8_t debugQueueBuffer[ 16 * sizeof( DebugMsg_t ) ];
 osStaticMessageQDef_t debugQueueControlBlock;
@@ -126,6 +128,7 @@ void StartDebugTask(void const * argument);
 void StartListenTask(void const * argument);
 void StartTraitementTask(void const * argument);
 void StartServeurTask(void const * argument);
+void StartClientTask(void const * argument);
 
 /* USER CODE BEGIN PFP */
 static void Debug_EnvoyerMessage(const char *source, const char *texte);
@@ -256,6 +259,10 @@ int main(void)
 	/* definition and creation of serveurTask */
 	osThreadDef(serveurTask, StartServeurTask, osPriorityNormal, 0, 512);
 	serveurTaskHandle = osThreadCreate(osThread(serveurTask), NULL);
+
+	/* definition and creation of clientTask */
+	osThreadDef(clientTask, StartClientTask, osPriorityNormal, 0, 512);
+	clientTaskHandle = osThreadCreate(osThread(clientTask), NULL);
 
 	/* USER CODE BEGIN RTOS_THREADS */
 	/* USER CODE END RTOS_THREADS */
@@ -1039,6 +1046,59 @@ void StartServeurTask(void const * argument)
 		}
 	}
 	/* USER CODE END StartServeurTask */
+}
+
+/* USER CODE BEGIN Header_StartClientTask */
+/**
+ * @brief Function implementing the clientTask thread.
+ * @param argument: Not used
+ * @retval None
+ */
+/* USER CODE END Header_StartClientTask */
+void StartClientTask(void const * argument)
+{
+	/* USER CODE BEGIN StartClientTask */
+	ip4_addr_t ips[NB_NOEUDS_MAX];
+	uint32_t   rms;
+	uint8_t    alerte;
+	char       ipTexte[16];
+	char       buf[80];
+	int        nb;
+
+	/* 1. Attend que LwIP soit prêt */
+	while (reseauPret == 0U)
+	{
+		osDelay(100);
+	}
+
+	for (;;)
+	{
+		/* 2. Toutes les 60 s, seulement si le système est en marche */
+		osDelay(CLIENT_PERIODE_MS);
+		if (systemeEnMarche == 0U) continue;
+
+		/* 3. Copie la liste des cartes connues (sous mutex, dans la lib) */
+		nb = Table_Copier(ips, NB_NOEUDS_MAX);
+		snprintf(buf, sizeof(buf), "Synchronisation avec %d carte(s)", nb);
+		Debug_EnvoyerMessage("client", buf);
+
+		/* 4. Interroge chaque carte une par une */
+		for (int i = 0; i < nb; i++)
+		{
+			ip4addr_ntoa_r(&ips[i], ipTexte, sizeof(ipTexte));
+			if (Client_Demander(&ips[i], &rms, &alerte) == BROADCAST_OK)
+			{
+				snprintf(buf, sizeof(buf), "%s : Norme RMS=%lu mg %s",
+						ipTexte, (unsigned long)rms, (alerte != 0U) ? "ALERTE" : "normal");
+			}
+			else
+			{
+				snprintf(buf, sizeof(buf), "%s : pas de reponse", ipTexte);
+			}
+			Debug_EnvoyerMessage("client", buf);
+		}
+	}
+	/* USER CODE END StartClientTask */
 }
 
 /* MPU Configuration */

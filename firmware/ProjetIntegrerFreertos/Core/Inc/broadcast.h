@@ -56,4 +56,8 @@ void Serveur_Init(void);
 struct netconn *Serveur_Attendre(void);   /* attend qu'une carte se connecte */
 void Serveur_Repondre(struct netconn *client, uint32_t rmsMax, uint8_t alerte, uint8_t enMarche);
 
+/* ===================== Client TCP ===================== */
+int  Table_Copier(ip4_addr_t *ips, int max);   /* copie les IP de la table, retourne leur nombre */
+int  Client_Demander(const ip4_addr_t *ip, uint32_t *rms, uint8_t *alerte);
+
 #endif /* INC_BROADCAST_H_ */

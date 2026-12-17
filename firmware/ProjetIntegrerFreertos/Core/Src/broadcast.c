@@ -16,6 +16,7 @@
 #include "cmsis_os.h"     /* xTaskGetTickCount */
 #include "lwip/api.h"     /* netconn_xxx, netbuf_xxx */
 #include "lwip/netif.h"   /* gnetif : IP de la carte */
+#include <stdlib.h>       /* strtoul */
 
 /* Interface réseau créée par CubeMX dans lwip.c */
 extern struct netif gnetif;
@@ -27,6 +28,7 @@ static struct netconn *s_connServeur = NULL;   /* serveur TCP port 12345 */
 /* Écoute : connexion UDP sur le port 12345 et table des cartes détectées */
 static struct netconn *s_connEcoute = NULL;
 static Noeud_t         s_table[NB_NOEUDS_MAX];
+static SemaphoreHandle_t s_tableMutex = NULL;   /* table écrite par listenTask, lue par clientTask */
 
 /* ================= Fonctions privées ================= */
 
@@ -116,6 +118,7 @@ int Broadcast_Envoyer(void)
 
 void Ecoute_Init(void)
 {
+	s_tableMutex = xSemaphoreCreateMutex();
 	s_connEcoute = netconn_new(NETCONN_UDP);
 	netconn_bind(s_connEcoute, IP_ADDR_ANY, BROADCAST_PORT);   /* reçoit aussi le .15    */
 	netconn_set_recvtimeout(s_connEcoute, 1000);              /* rend la main après 1 s */
@@ -135,44 +138,54 @@ int Ecoute_Recevoir(ip4_addr_t *ip)
 	if (ip4_addr_cmp(ip, netif_ip4_addr(&gnetif))) return 0;
 
 	/* 3. Carte déjà connue : on met son heure à jour */
+	xSemaphoreTake(s_tableMutex, portMAX_DELAY);
 	for (int i = 0; i < NB_NOEUDS_MAX; i++)
 	{
 		if (s_table[i].actif && ip4_addr_cmp(&s_table[i].ip, ip))
 		{
 			s_table[i].dernierTick = xTaskGetTickCount();
+			xSemaphoreGive(s_tableMutex);
 			return 0;
 		}
 		if (!s_table[i].actif && libre < 0) libre = i;   /* 1re case vide */
 	}
 
 	/* 4. Nouvelle carte : on la range dans la 1re case vide */
-	if (libre < 0) return 0;   /* table pleine */
-	s_table[libre].ip = *ip;
-	s_table[libre].dernierTick = xTaskGetTickCount();
-	s_table[libre].actif = 1;
-	return 1;
+	if (libre >= 0)
+	{
+		s_table[libre].ip = *ip;
+		s_table[libre].dernierTick = xTaskGetTickCount();
+		s_table[libre].actif = 1;
+	}
+	xSemaphoreGive(s_tableMutex);
+	return (libre >= 0);
 }
 
 int Table_Purger(ip4_addr_t *ip)
 {
+	xSemaphoreTake(s_tableMutex, portMAX_DELAY);
 	for (int i = 0; i < NB_NOEUDS_MAX; i++)
 	{
 		if (s_table[i].actif && (xTaskGetTickCount() - s_table[i].dernierTick) >= NOEUD_TIMEOUT_MS)
 		{
 			*ip = s_table[i].ip;    /* on rend l'IP retirée pour l'afficher */
 			s_table[i].actif = 0;   /* muette depuis 1 min 30 : la case redevient libre */
+			xSemaphoreGive(s_tableMutex);
 			return 1;
 		}
 	}
+	xSemaphoreGive(s_tableMutex);
 	return 0;
 }
 
 void Table_Vider(void)
 {
+	xSemaphoreTake(s_tableMutex, portMAX_DELAY);
 	for (int i = 0; i < NB_NOEUDS_MAX; i++)
 	{
 		s_table[i].actif = 0;   /* toutes les cases redeviennent libres */
 	}
+	xSemaphoreGive(s_tableMutex);
 }
 
 /* ===================== Serveur TCP ===================== */
@@ -212,4 +225,58 @@ void Serveur_Repondre(struct netconn *client, uint32_t rmsMax, uint8_t alerte, u
 	/* Dans les deux cas, on raccroche */
 	netconn_close(client);
 	netconn_delete(client);
+}
+
+/* ===================== Client TCP ===================== */
+
+int Table_Copier(ip4_addr_t *ips, int max)
+{
+	int n = 0;
+
+	if (s_tableMutex == NULL) return 0;   /* écoute pas encore démarrée */
+
+	xSemaphoreTake(s_tableMutex, portMAX_DELAY);
+	for (int i = 0; i < NB_NOEUDS_MAX && n < max; i++)
+	{
+		if (s_table[i].actif) ips[n++] = s_table[i].ip;
+	}
+	xSemaphoreGive(s_tableMutex);
+	return n;
+}
+
+int Client_Demander(const ip4_addr_t *ip, uint32_t *rms, uint8_t *alerte)
+{
+	struct netconn *conn;
+	struct netbuf  *nb;
+	ip_addr_t       dest;
+	char            texte[BROADCAST_TAILLE_MAX];
+	size_t          lu = 0;
+	err_t           err;
+	const char     *p;
+
+	/* 1. Connexion TCP au serveur de l'autre carte (port 12345) */
+	conn = netconn_new(NETCONN_TCP);
+	netconn_set_recvtimeout(conn, 2000);   /* n'attend pas la réponse plus de 2 s */
+	ip_addr_copy_from_ip4(dest, *ip);
+	err = netconn_connect(conn, &dest, BROADCAST_PORT);
+
+	/* 2. Lit tout ce que le serveur envoie, jusqu'à ce qu'il raccroche */
+	while (err == ERR_OK && netconn_recv(conn, &nb) == ERR_OK)
+	{
+		lu += netbuf_copy(nb, texte + lu, sizeof(texte) - 1U - lu);
+		netbuf_delete(nb);
+	}
+	texte[lu] = '\0';
+	netconn_close(conn);
+	netconn_delete(conn);
+
+	/* 3. Rien reçu (carte absente ou en pause) */
+	if (lu == 0U) return BROADCAST_ERREUR;
+
+	/* 4. Lit le nombre après "Norme RMS": et le statut */
+	p = strstr(texte, "\"Norme RMS\"");
+	if (p == NULL) return BROADCAST_ERREUR;
+	*rms = (uint32_t)strtoul(strchr(p, ':') + 1, NULL, 10);
+	*alerte = (strstr(texte, "\"alerte\"") != NULL) ? 1U : 0U;
+	return BROADCAST_OK;
 }
