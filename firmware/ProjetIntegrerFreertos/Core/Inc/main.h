@@ -116,6 +116,10 @@ void Error_Handler(void);
 #define SWO_GPIO_Port GPIOB
 #define LD2_Pin GPIO_PIN_7
 #define LD2_GPIO_Port GPIOB
+#define RTC_SDL_Pin GPIO_PIN_8
+#define RTC_SDL_GPIO_Port GPIOB
+#define RTC_SDA_Pin GPIO_PIN_9
+#define RTC_SDA_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 
