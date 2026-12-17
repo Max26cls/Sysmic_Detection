@@ -24,6 +24,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <math.h>      /* sqrtf */
 #include <stdio.h>
 #include <string.h>
 #include "broadcast.h"
@@ -49,6 +50,14 @@ typedef struct
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/* Traitement (étape 2) */
+#define MOY_GLISSANTE_N   10U       /* moyenne glissante sur 10 mesures      */
+#define FENETRE_RMS       100U      /* 100 mesures = 1 s à 100 Hz            */
+#define ADC_VERS_MV       (3300.0f / 4095.0f)   /* 12 bits, Vref = 3,3 V     */
+#define SEUIL_ALERTE_MV   30U       /* norme > 30 mV (~0,1 g) = secousse     */
+#define HISTO_RMS_S       60U       /* max sur les 60 dernières secondes     */
+
 #define ADC_NB_VOIES       3U    /* X, Y, Z                                */
 #define DEBUG_QUEUE_LEN    16U   /* 16 messages max en attente pour l'UART */
 /* USER CODE END PD */
@@ -92,6 +101,8 @@ static volatile uint8_t reseauPret      = 0U;   /* écrit par defaultTask */
 static uint16_t          adcBuffer[ADC_NB_VOIES];
 static volatile uint8_t  dmaConvComplete = 0U;
 static volatile uint32_t nbConvDma       = 0U;
+static volatile uint32_t rmsMax60        = 0U;   /* écrit par traitementTask, lu par serveurTask */
+static volatile uint8_t  alerteLocale    = 0U;   /* 1 = secousse dans les 60 dernières s         */
 
 /* USER CODE END PV */
 
@@ -863,25 +874,102 @@ void StartListenTask(void const * argument)
 void StartTraitementTask(void const * argument)
 {
 	/* USER CODE BEGIN StartTraitementTask */
-	Mesure_t m;
-	uint32_t nbRecues = 0U;
-	char buf[80];
+		Mesure_t m;
 
-	for (;;)
-	{
-		/* Dort jusqu'à ce que l'acquisition envoie une mesure */
-		xQueueReceive(mesureQueueHandle, &m, portMAX_DELAY);
-		nbRecues++;
+		/* Moyenne glissante : les 10 dernières mesures de chaque axe (en mV) */
+		float    histo[3][MOY_GLISSANTE_N] = {{0.0f}};
+		float    sommeGliss[3] = {0.0f, 0.0f, 0.0f};
+		uint32_t iGliss = 0U;
+		uint32_t nbDansFiltre = 0U;
 
-		/* 100 mesures = 1 s : on en affiche une par seconde */
-		if ((nbRecues % 100U) == 0U)
+		/* RMS : somme et somme des carrés sur la fenêtre de 1 s */
+		float    somme[3]       = {0.0f, 0.0f, 0.0f};
+		float    sommeCarres[3] = {0.0f, 0.0f, 0.0f};
+		uint32_t nbMesures = 0U;
+
+		/* Les 60 dernières normes (1 par seconde), dans un tableau tournant */
+		uint32_t normes[HISTO_RMS_S] = {0U};
+		uint32_t iNorme = 0U;
+
+		char buf[80];
+
+		for (;;)
 		{
-			snprintf(buf, sizeof(buf), "X=%u Y=%u Z=%u recues=%lu",
-					(unsigned)m.x, (unsigned)m.y, (unsigned)m.z, (unsigned long)nbRecues);
-			Debug_EnvoyerMessage("traitement", buf);
+			/* 1. Attend la mesure suivante (la tâche dort en attendant) */
+			xQueueReceive(mesureQueueHandle, &m, portMAX_DELAY);
+
+			/* 2. Conversion en mV */
+			float mv[3] = { m.x * ADC_VERS_MV, m.y * ADC_VERS_MV, m.z * ADC_VERS_MV };
+
+			for (int a = 0; a < 3; a++)
+			{
+				/* 3. Moyenne glissante : on retire la plus vieille valeur, on ajoute la nouvelle */
+				sommeGliss[a] -= histo[a][iGliss];
+				histo[a][iGliss] = mv[a];
+				sommeGliss[a] += mv[a];
+			}
+			iGliss = (iGliss + 1U) % MOY_GLISSANTE_N;
+
+			/* Le filtre n'est valable qu'une fois rempli (10 premières mesures) */
+			if (nbDansFiltre < MOY_GLISSANTE_N)
+			{
+				nbDansFiltre++;
+				continue;
+			}
+
+			for (int a = 0; a < 3; a++)
+			{
+				/* 4. Valeur filtrée : on cumule elle et son carré */
+				float filtre = sommeGliss[a] / (float)MOY_GLISSANTE_N;
+				somme[a]       += filtre;
+				sommeCarres[a] += filtre * filtre;
+			}
+			nbMesures++;
+
+			/* 5. Toutes les 100 mesures (1 s) : RMS des variations par axe, et norme.
+			      On retire la moyenne de la seconde (= la position de repos et la gravité) :
+			      RMS = racine( moyenne des carrés - carré de la moyenne ) */
+			if (nbMesures >= FENETRE_RMS)
+			{
+				float rms[3];
+				for (int a = 0; a < 3; a++)
+				{
+					float moy  = somme[a] / (float)FENETRE_RMS;
+					float var  = (sommeCarres[a] / (float)FENETRE_RMS) - (moy * moy);
+					rms[a] = (var > 0.0f) ? sqrtf(var) : 0.0f;   /* var < 0 possible par arrondi */
+				}
+				float norme = sqrtf(rms[0] * rms[0] + rms[1] * rms[1] + rms[2] * rms[2]);
+
+				/* 6. Max des 60 dernières secondes : on remplace la plus vieille norme */
+				normes[iNorme] = (uint32_t)norme;
+				iNorme = (iNorme + 1U) % HISTO_RMS_S;
+
+				uint32_t max = 0U;
+				for (uint32_t k = 0U; k < HISTO_RMS_S; k++)
+				{
+					if (normes[k] > max) max = normes[k];
+				}
+				rmsMax60 = max;
+
+				/* 7. Seuil local : secousse si le max dépasse le seuil */
+				alerteLocale = (max > SEUIL_ALERTE_MV) ? 1U : 0U;
+
+				snprintf(buf, sizeof(buf), "RMS X=%u Y=%u Z=%u norme=%u max60=%lu %s",
+						(unsigned)rms[0], (unsigned)rms[1], (unsigned)rms[2],
+						(unsigned)norme, (unsigned long)max,
+						(alerteLocale != 0U) ? "ALERTE" : "normal");
+				Debug_EnvoyerMessage("traitement", buf);
+
+				/* nouvelle fenêtre de 1 s */
+				for (int a = 0; a < 3; a++)
+				{
+					somme[a] = 0.0f;
+					sommeCarres[a] = 0.0f;
+				}
+				nbMesures = 0U;
+			}
 		}
-	}
-	/* USER CODE END StartTraitementTask */
+		/* USER CODE END StartTraitementTask */
 }
 
 /* MPU Configuration */
