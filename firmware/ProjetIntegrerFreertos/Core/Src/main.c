@@ -55,7 +55,8 @@ typedef struct
 #define MOY_GLISSANTE_N   10U       /* moyenne glissante sur 10 mesures      */
 #define FENETRE_RMS       100U      /* 100 mesures = 1 s à 100 Hz            */
 #define ADC_VERS_MV       (3300.0f / 4095.0f)   /* 12 bits, Vref = 3,3 V     */
-#define SEUIL_ALERTE_MV   30U       /* norme > 30 mV (~0,1 g) = secousse     */
+#define MV_PAR_G          330.0f    /* ADXL335 alimenté en 3,3 V : ~330 mV par g */
+#define SEUIL_ALERTE_MG   100U      /* norme > 100 mg (0,1 g) = secousse          */
 #define HISTO_RMS_S       60U       /* max sur les 60 dernières secondes     */
 
 #define ADC_NB_VOIES       3U    /* X, Y, Z                                */
@@ -967,6 +968,7 @@ void StartTraitementTask(void const * argument)
 				rms[a] = (var > 0.0f) ? sqrtf(var) : 0.0f;   /* var < 0 possible par arrondi */
 			}
 			float norme = sqrtf(rms[0] * rms[0] + rms[1] * rms[1] + rms[2] * rms[2]);
+			norme = norme * 1000.0f / MV_PAR_G;   /* mV -> milli-g */
 
 			/* 6. Max des 60 dernières secondes : on remplace la plus vieille norme */
 			normes[iNorme] = (uint32_t)norme;
@@ -980,7 +982,7 @@ void StartTraitementTask(void const * argument)
 			rmsMax60 = max;
 
 			/* 7. Seuil local : secousse si le max dépasse le seuil */
-			alerteLocale = (max > SEUIL_ALERTE_MV) ? 1U : 0U;
+			alerteLocale = (max > SEUIL_ALERTE_MG) ? 1U : 0U;
 
 			snprintf(buf, sizeof(buf), "RMS X=%u Y=%u Z=%u norme=%u max60=%lu %s",
 					(unsigned)rms[0], (unsigned)rms[1], (unsigned)rms[2],
