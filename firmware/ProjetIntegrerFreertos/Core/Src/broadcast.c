@@ -22,6 +22,8 @@ extern struct netif gnetif;
 
 /* La connexion UDP, créée une seule fois par Broadcast_Init() */
 static struct netconn *s_conn = NULL;
+static struct netconn *s_connServeur = NULL;   /* serveur TCP port 12345 */
+
 /* Écoute : connexion UDP sur le port 12345 et table des cartes détectées */
 static struct netconn *s_connEcoute = NULL;
 static Noeud_t         s_table[NB_NOEUDS_MAX];
@@ -171,4 +173,43 @@ void Table_Vider(void)
 	{
 		s_table[i].actif = 0;   /* toutes les cases redeviennent libres */
 	}
+}
+
+/* ===================== Serveur TCP ===================== */
+
+void Serveur_Init(void)
+{
+	s_connServeur = netconn_new(NETCONN_TCP);
+	netconn_bind(s_connServeur, IP_ADDR_ANY, BROADCAST_PORT);   /* port 12345 en TCP */
+	netconn_listen(s_connServeur);                              /* attend des clients */
+}
+
+struct netconn *Serveur_Attendre(void)
+{
+	struct netconn *client = NULL;
+	netconn_accept(s_connServeur, &client);   /* la tâche dort jusqu'à une connexion */
+	return client;
+}
+
+void Serveur_Repondre(struct netconn *client, uint32_t rmsMax, uint8_t alerte, uint8_t enMarche)
+{
+	char json[160];
+	char horodatage[24];
+	int  n;
+
+	/* En marche : on envoie le JSON "data". En pause : on n'envoie rien */
+	if (enMarche)
+	{
+		Broadcast_Horodatage(horodatage, sizeof(horodatage));
+		n = snprintf(json, sizeof(json),
+				"{\"type\":\"data\",\"id\":\"nucleo-%02u\",\"timestamp\":\"%s\","
+				"\"acceleration\":{\"Norme RMS\":%lu},\"status\":\"%s\"}",
+				(unsigned)ip4_addr4(netif_ip4_addr(&gnetif)), horodatage,
+				(unsigned long)rmsMax, alerte ? "alerte" : "normal");
+		netconn_write(client, json, n, NETCONN_COPY);
+	}
+
+	/* Dans les deux cas, on raccroche */
+	netconn_close(client);
+	netconn_delete(client);
 }

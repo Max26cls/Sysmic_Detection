@@ -50,4 +50,10 @@ int  Ecoute_Recevoir(ip4_addr_t *ip);   /* 1 = nouvelle carte, mise dans *ip   *
 int  Table_Purger(ip4_addr_t *ip);      /* 1 = une carte retirée, mise dans *ip */
 void Table_Vider(void);                 /* retire toutes les cartes             */
 
+/* ===================== Serveur TCP ===================== */
+#include "lwip/api.h"
+void Serveur_Init(void);
+struct netconn *Serveur_Attendre(void);   /* attend qu'une carte se connecte */
+void Serveur_Repondre(struct netconn *client, uint32_t rmsMax, uint8_t alerte, uint8_t enMarche);
+
 #endif /* INC_BROADCAST_H_ */
